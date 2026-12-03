@@ -23,6 +23,39 @@ def run(*cmd: str) -> None:
     subprocess.run(cmd, cwd=ROOT, check=True)
 
 
+# Qt pieces a pure QtWidgets app never loads. Pruned from the onedir build so
+# the installer and OTA downloads stay small; a plain rebuild regenerates and
+# re-prunes them identically.
+PRUNE = [
+    "PySide6/opengl32sw.dll",            # software-OpenGL fallback, app never uses GL
+    "PySide6/Qt6OpenGL.dll",
+    "PySide6/Qt6Qml*.dll", "PySide6/Qt6Quick.dll",       # QML/Quick stack
+    "PySide6/Qt6Pdf.dll", "PySide6/plugins/imageformats/qpdf.dll",
+    "PySide6/Qt6VirtualKeyboard.dll",
+    "PySide6/plugins/platforminputcontexts/qtvirtualkeyboardplugin.dll",
+    "PySide6/Qt6Network.dll", "PySide6/QtNetwork.pyd",   # updates use urllib, not QtNetwork
+    "PySide6/plugins/networkinformation", "PySide6/plugins/tls",
+    "PySide6/plugins/platforms/qdirect2d.dll",
+    "PySide6/plugins/imageformats/qgif.dll", "PySide6/plugins/imageformats/qicns.dll",
+    "PySide6/plugins/imageformats/qtga.dll", "PySide6/plugins/imageformats/qtiff.dll",
+    "PySide6/plugins/imageformats/qwbmp.dll", "PySide6/plugins/imageformats/qwebp.dll",
+]
+
+
+def prune(app_dir: Path) -> None:
+    internal = app_dir / "_internal"
+    freed = 0
+    for pattern in PRUNE:
+        for p in internal.glob(pattern):
+            if p.is_dir():
+                freed += sum(f.stat().st_size for f in p.rglob("*") if f.is_file())
+                shutil.rmtree(p)
+            else:
+                freed += p.stat().st_size
+                p.unlink()
+    print(f"+ pruned unused Qt pieces: {freed / 1e6:.1f} MB")
+
+
 def main() -> int:
     icon = ROOT / "assets" / "icon.ico"
     gui_icon = ROOT / "src" / "mediarenamer" / "gui" / "icon.ico"
@@ -33,6 +66,7 @@ def main() -> int:
         "-p", "src", "--specpath", "build_spec", "tools/entry_gui.py")
 
     app_dir = ROOT / "dist" / "MediaRenamer"
+    prune(app_dir)
     app_zip = ROOT / "build" / "app.zip"
     app_zip.parent.mkdir(exist_ok=True)
     print("+ zipping", app_dir)
