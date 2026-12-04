@@ -78,7 +78,8 @@ src/mediarenamer/
   tvsources.py       uniform TVmaze / TMDb-TV interface (ShowCand, Ep)
   plan.py            naming schemes, folder logic, build_plan() -> [Op]
   journal.py         apply_ops() and undo_last()
-  probe.py           video resolution/codec (MediaInfo DLL, else name tags)
+  mediainfo.py       our own container reader: MKV/WebM, MP4/MOV, AVI, RMVB, MPEG-TS
+  probe.py           FileBot-style vf/vc from mediainfo.py, else name tags
   config.py          ~/.mediarenamer/config.json settings
   update.py          OTA updates from GitHub releases
   providers/
@@ -98,7 +99,9 @@ tools/
   entry_gui.py       PyInstaller entry point (absolute import; see §10)
   make_icon.py       renders assets/icon.svg -> icon.ico + icon.png
 assets/              icon.svg (source), icon.ico, icon.png
-tests/               59 unittest tests (parse, CJK, anime, naming, offscreen GUI)
+tests/               65 unittest tests (parse, CJK, anime, naming, media headers, offscreen GUI)
+  fixtures/media/    15 tiny video clips for the header reader
+tools/make_media_fixtures.py   regenerates those clips with ffmpeg
 MediaRenamer.cmd     dev launcher (pythonw from source)
 ```
 
@@ -323,14 +326,43 @@ value only if the env var is unset. **Never print or log the key** (report lengt
 
 ## 9. Video probing (`probe.py`)
 
-Returns `(vf, vc)` like FileBot (`1080p`, `x265`). Order: a **MediaInfo** library
-(`MEDIAINFO_DLL` env var, then `C:\Program Files\FileBot\lib\MediaInfo.dll`,
-`C:\Program Files\MediaInfo\MediaInfo.dll`, or `MediaInfo.dll` on PATH), then tags in the
-file name, then nothing. It never raises.
+`probe(path)` returns `(vf, vc)` like FileBot (`1080p`, `x265`), used in FileBot-scheme
+movie names. Evidence order: the file's own headers via **`mediainfo.py`**, then tags in
+the file name, then nothing. It never raises. No MediaInfo DLL, ffprobe or FileBot needed
+(the app used FileBot's `MediaInfo.dll` until FileBot was uninstalled on 2026-12-03).
 
-> **Heads-up:** FileBot was uninstalled on 2026-12-03, so its bundled `MediaInfo.dll` is
-> gone. Unless MediaInfo is installed elsewhere, movie names now take resolution/codec
-> only from the file name (a file named `Movie.2020.mkv` gets no `1080p.x265` part).
+**`mediainfo.read(path) -> VideoInfo | None`** (pure Python) reads only small parts of the
+file, so it is fast on network shares:
+- **Matroska/WebM** (EBML): walks Segment children, follows the SeekHead when Tracks sits
+  after the clusters, reads the first video TrackEntry (CodecID, PixelWidth/Height,
+  FlagInterlaced, CodecPrivate).
+- **MP4/MOV** (ISO BMFF): finds `moov` even when it is at the end of the file, picks the
+  `trak` whose `hdlr` is `vide`, reads the `stsd` sample entry (`avc1`, `hvc1`, `av01`, …)
+  for codec and coded width/height.
+- **AVI** (RIFF): `strh`/`strf` BITMAPINFOHEADER for size and FourCC (XVID, DIVX, H264…).
+- **RealMedia** (.rm/.rmvb): `MDPR` chunk's `VIDO` block (RV40, RV30, RV20 + size).
+- **MPEG-TS / M2TS** (188- or 192-byte packets): PAT → PMT gives the video stream type
+  (H.264, H.265, MPEG-2…); the size comes from parsing the **H.264 / H.265 SPS** (exp-Golomb
+  fields, cropping) in the first ~4 MB of that stream.
+- The container is **sniffed from the bytes**, not the extension: some web sources ship
+  MPEG-TS files named `.mp4`.
+- WMV/ASF is not parsed; it falls back to name tags.
+
+The **encoder** (x264, x265, XviD, DivX) is not in any header field: those encoders write a
+text signature (`x264 - core`, `x265 (build`, `XviD`, `DivX`) into the first frame, so the
+reader scans the codec private data plus ~1.5 MB from the first cluster / `mdat` / `movi`.
+
+`vc` follows FileBot: `x264`/`x265` when that encoder signed the stream, otherwise `AVC` /
+`HEVC`; MPEG-4 Part 2 is `XviD` or `DivX`; others are the format (`AV1`, `VP9`, `RV40`).
+`vf` uses **width and height**: a video takes the first standard (4320, 2160, 1440, 1080,
+720, 576, 540, 480, 360, 240) it reaches in either dimension, or that it exceeds the next
+smaller one in both, so a 1920×800 scope movie is `1080p` and 3840×1600 is `2160p`;
+interlaced gets `i` (`1080i`).
+
+Tests: `tests/test_mediainfo.py` runs against 15 tiny clips in `tests/fixtures/media`
+(one per container/codec/encoder case, ~500 KB total), regenerated with
+`python tools/make_media_fixtures.py` (needs ffmpeg with libx264, libx265, libsvtav1,
+libvpx-vp9, libxvid).
 
 ---
 
@@ -448,7 +480,7 @@ subfolders. `scan()` treats the dropped folder's own name as path context, so sc
 
 - Run from source: `MediaRenamer.cmd`, or `python -m mediarenamer.gui` (the package is
   installed editable with `pip install -e . --no-deps`). Requires Python 3.14 and PySide6.
-- Tests: `python -m unittest discover -s tests` (59 tests). GUI tests run headless; set
+- Tests: `python -m unittest discover -s tests` (65 tests). GUI tests run headless; set
   `QT_QPA_PLATFORM=offscreen` and `QT_QPA_FONTDIR=C:/Windows/Fonts`.
 - `tests/test_naming.py` uses real temp folders for movie-folder tests, because
   `_other_videos_on_disk` reads the disk.
@@ -465,6 +497,6 @@ subfolders. `scan()` treats the dropped folder's own name as path context, so sc
   `Show {id}` for TV and the movie-file stem for movies (§6).
 - Without a TMDb key, movies and CJK TV matching degrade (movies all UNMATCHED).
 - Jikan is unreachable on the owner's network, so anime episode titles are often absent.
-- After FileBot's removal, movie `vf/vc` comes only from file-name tags (§9).
+- WMV files get `vf/vc` only from file-name tags (§9).
 - Undo after a folder rename re-resolves the dropped path to its parent if the old path
   no longer exists.
