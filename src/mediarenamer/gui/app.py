@@ -30,9 +30,9 @@ from .. import __version__, config
 from .. import update as ota
 from ..cli import scan
 from ..journal import apply_ops, undo_last
-from ..match import MatchResult, match_all
+from ..match import MatchResult, accept_match, match_all
 from ..parse import COMPANION_EXTS, VIDEO_EXTS, parse_file
-from ..plan import build_plan, planned_folder_name, title_groups
+from ..plan import build_plan, follow_folder, planned_folder_name, title_groups
 from .style import apply_theme
 
 ICON_FILE = Path(__file__).resolve().parent / "icon.ico"
@@ -105,7 +105,14 @@ TINT = {
 }
 
 
+def _can_accept(r: MatchResult) -> bool:
+    """An unmatched row with a guess the user may confirm."""
+    return r.status == "UNMATCHED" and bool(r.candidate)
+
+
 class ResultsModel(QAbstractTableModel):
+    accept_requested = Signal(list)     # unmatched MatchResults the user confirmed
+
     def __init__(self, results: list[MatchResult] | None = None) -> None:
         super().__init__()
         self.rows: list[MatchResult] = []
@@ -120,18 +127,6 @@ class ResultsModel(QAbstractTableModel):
         self.checked = [r.status == "AUTO" and bool(r.new_name) for r in self.rows]
         self.done = [False] * len(self.rows)
         self.endResetModel()
-
-    def replace_rows(self, results: list[MatchResult]) -> int:
-        by_path = {str(r.file.path).casefold(): r for r in results}
-        n = 0
-        for i, old in enumerate(self.rows):
-            new = by_path.get(str(old.file.path).casefold())
-            if new is not None:
-                self.rows[i], self.done[i] = new, False
-                self.checked[i] = new.status == "AUTO" and bool(new.new_name)
-                self.dataChanged.emit(self.index(i, 0), self.index(i, len(COLS) - 1))
-                n += 1
-        return n
 
     def mark_done(self, paths: set[str]) -> None:
         for i, r in enumerate(self.rows):
@@ -174,7 +169,8 @@ class ResultsModel(QAbstractTableModel):
 
     def flags(self, index):
         f = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
-        if index.column() == 0 and self.rows[index.row()].new_name and not self.done[index.row()]:
+        r = self.rows[index.row()]
+        if index.column() == 0 and (r.new_name or _can_accept(r)) and not self.done[index.row()]:
             f |= Qt.ItemFlag.ItemIsUserCheckable
         return f
 
@@ -183,7 +179,7 @@ class ResultsModel(QAbstractTableModel):
         r = self.rows[i]
         status = self.status_of(i)
         if role == Qt.ItemDataRole.CheckStateRole and col == 0:
-            if not r.new_name or self.done[i]:
+            if not (r.new_name or _can_accept(r)) or self.done[i]:
                 return None
             return Qt.CheckState.Checked if self.checked[i] else Qt.CheckState.Unchecked
         if role == Qt.ItemDataRole.DisplayRole:
@@ -193,6 +189,8 @@ class ResultsModel(QAbstractTableModel):
                 return r.file.path.name
             if col == 3:
                 if status == "UNMATCHED":
+                    if r.candidate:
+                        return f"? {r.candidate}: not sure, tick to accept"
                     flagged = [t for t in r.trace if t.startswith("!")]
                     return "— " + (flagged[0] if flagged else (r.trace[-1] if r.trace else "no evidence"))
                 return r.new_name or "(name unchanged)"
@@ -213,6 +211,9 @@ class ResultsModel(QAbstractTableModel):
 
     def setData(self, index, value, role=Qt.ItemDataRole.EditRole) -> bool:
         if role == Qt.ItemDataRole.CheckStateRole and index.column() == 0:
+            if _can_accept(self.rows[index.row()]):
+                self.accept_requested.emit([self.rows[index.row()]])
+                return True
             self.checked[index.row()] = (Qt.CheckState(value) == Qt.CheckState.Checked)
             self.dataChanged.emit(index, index)
             return True
@@ -447,7 +448,7 @@ class SectionPanel(QFrame):
         if not rows:
             return
         menu = QMenu(self)
-        menu.addAction("Accept", lambda: self.model.set_checked_rows(rows, True))
+        menu.addAction("Accept", lambda: self._accept(rows))
         menu.addAction("Reject", lambda: self.model.set_checked_rows(rows, False))
         menu.addSeparator()
         force = menu.addMenu("Re-match as")
@@ -458,6 +459,12 @@ class SectionPanel(QFrame):
         menu.addSeparator()
         menu.addAction("Open containing folder", lambda: _open_folder(self.model.rows[rows[0]].file.path))
         menu.exec(self.table.viewport().mapToGlobal(pos))
+
+    def _accept(self, rows: list[int]) -> None:
+        self.model.set_checked_rows(rows, True)
+        guesses = [self.model.rows[i] for i in rows if _can_accept(self.model.rows[i])]
+        if guesses:
+            self.model.accept_requested.emit(guesses)
 
     def _ask_season(self, paths: list[Path]) -> None:
         n, ok = QInputDialog.getInt(self, "Season", "Season number for the selected files:", 1, 1, 99)
@@ -546,6 +553,8 @@ class MainWindow(QMainWindow):
         self.animate = True              # tests switch this off
         self.visible_panels: list[SectionPanel] = []
         self.queued: list[Section] = []
+        self.results: list[MatchResult] = []   # everything the last match returned
+        self._row_state: dict[int, tuple[bool, bool]] = {}   # id(result) -> (ticked, done)
         self.setWindowTitle("mediarenamer")
         self.resize(1280, 760)
         self.setAcceptDrops(True)
@@ -716,6 +725,7 @@ class MainWindow(QMainWindow):
     def clear(self) -> None:
         self.paths.clear()
         self.queued.clear()
+        self.results = []
         for p in list(self.visible_panels):
             self._remove_panel(p)
         self.trace.clear()
@@ -753,20 +763,68 @@ class MainWindow(QMainWindow):
     def _match_done(self, results: list) -> None:
         for p in list(self.visible_panels):
             self._remove_panel(p)
-        self.queued = split_sections(results, self.paths, bool(self.cfg.get("prefer_original_titles")),
-                                     bool(self.cfg.get("rename_folders", True)),
-                                     self.cfg.get("movie_scheme", "filebot"))
+        self.results = list(results)
+        self.queued = self._split(results)
         self._fill_slots()
         self._busy(False, f"Matched {len(results)} file(s) in {len(self.queued) + len(self.visible_panels)} title(s)")
         if self.visible_panels and self.visible_panels[0].model.rows:
             self.visible_panels[0].table.selectRow(0)
 
     def _rematch_done(self, results: list) -> None:
-        n = sum(p.model.replace_rows(results) for p in self.visible_panels)
+        new = {str(r.file.path).casefold(): r for r in results}
+        old = {id(r): new.get(str(r.file.path).casefold(), r) for r in self.results}
+        self.results = [old[id(r)] for r in self.results]
+        self._regroup(old, first=results)
+        self._busy(False, f"Re-matched {len(results)} file(s)")
+
+    def _split(self, results: list[MatchResult]) -> list[Section]:
+        return split_sections(results, self.paths, bool(self.cfg.get("prefer_original_titles")),
+                              bool(self.cfg.get("rename_folders", True)),
+                              self.cfg.get("movie_scheme", "filebot"))
+
+    def _accept_guesses(self, guesses: list[MatchResult]) -> None:
+        """The user confirmed unmatched rows: name them and give each title its own column."""
+        accepted = [x for r in guesses for x in accept_match(r, self.results)]
+        if not accepted:
+            return
+        self.setCursor(Qt.CursorShape.BusyCursor)
+        try:
+            build_plan(accepted, **self._naming())
+        finally:
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+        self._regroup({}, first=accepted, tick=accepted)
+
+    def _regroup(self, replaced: dict[int, MatchResult], first: list[MatchResult],
+                 tick: list[MatchResult] = ()) -> None:
+        """Split the results into columns again after some rows changed title, keeping ticks,
+        done rows and dismissed titles. Columns holding `first` rows come first."""
+        state: dict[int, tuple[bool, bool]] = {}
+        alive: set[int] = set()
         for p in self.visible_panels:
-            p.refresh()
-        self._refresh_counts()
-        self._busy(False, f"Re-matched {n} file(s)")
+            for r, c, d in zip(p.model.rows, p.model.checked, p.model.done):
+                new = replaced.get(id(r), r)
+                alive.add(id(new))
+                if new is r:
+                    state[id(r)] = (c, d)
+        alive |= {id(replaced.get(id(r), r)) for s in self.queued for r in s.results}
+        state.update({id(r): (True, False) for r in tick})
+        firsts = {id(r) for r in first}
+
+        # split everything, so a folder that also held a dismissed title isn't renamed after this one
+        sections = self._split(self.results)
+        for s in sections:
+            s.results = [r for r in s.results if id(r) in alive]
+        sections = [s for s in sections if s.results]
+        sections.sort(key=lambda s: not any(id(r) in firsts for r in s.results))
+        for p in list(self.visible_panels):
+            self._remove_panel(p)
+        self.queued = sections
+        self._row_state = state
+        animate, self.animate = self.animate, False
+        self._fill_slots()
+        self.animate = animate
+        if self.visible_panels:
+            self.visible_panels[0].table.selectRow(0)
 
     def _match_failed(self, msg: str) -> None:
         self._busy(False)
@@ -784,7 +842,13 @@ class MainWindow(QMainWindow):
         panel.dismiss_requested.connect(self._retire)
         panel.current_changed.connect(self._show_trace)
         panel.rematch_requested.connect(lambda paths, k, s: self._start_match(paths, False, k, s))
+        for i, r in enumerate(panel.model.rows):
+            if id(r) in self._row_state:
+                panel.model.checked[i], panel.model.done[i] = self._row_state[id(r)]
+        panel.refresh()
         panel.model.dataChanged.connect(lambda *_: self._refresh_counts())
+        # queued: the handler replaces this very panel, which must not happen inside its setData
+        panel.model.accept_requested.connect(self._accept_guesses, Qt.ConnectionType.QueuedConnection)
         self.visible_panels.append(panel)
         self.columns.addWidget(panel, 1)
         if self.animate:
@@ -825,6 +889,10 @@ class MainWindow(QMainWindow):
         # the folder is renamed only once every file of this title is accepted
         if roots and len(selected) < panel.model.pending():
             roots = []
+        # build_plan sees only this title's files: a show's folder that also holds other titles
+        # (split_sections planned no new name for it) must keep its name
+        if panel.section.kind == "tv" and not panel.section.folder_new_name:
+            roots = []
         ops = build_plan(selected, rename_roots=roots, **self._naming())
         if self.confirm_apply:
             preview = "\n".join(f"{o.src.name}\n   → {o.dst.name}" for o in ops[:8])
@@ -842,6 +910,7 @@ class MainWindow(QMainWindow):
                 continue
             # files now live under the new folder name; keep paths truthful
             self.paths = [folder_op.dst if p == folder_op.src else p for p in self.paths]
+            follow_folder(self.results, folder_op.src, folder_op.dst)
             if panel.section.root == folder_op.src:
                 panel.section.root = folder_op.dst
             panel.section.folder_new_name = None

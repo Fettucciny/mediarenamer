@@ -310,6 +310,14 @@ def build_plan(results: list[MatchResult], output: Path | None = None,
     return ops
 
 
+def follow_folder(results: list[MatchResult], src: Path, dst: Path) -> None:
+    """After a folder rename, point the results inside it at their new location, so rows that
+    were not part of the rename (unmatched, unticked) can still be applied."""
+    for r in results:
+        if _is_under(r.file.path, src):
+            r.file.path = dst / r.file.path.relative_to(src)
+
+
 def planned_folder_name(results: list[MatchResult], root: Path, prefer_original: bool = False,
                         movie_scheme: str = "filebot") -> str | None:
     groups = title_groups(results)

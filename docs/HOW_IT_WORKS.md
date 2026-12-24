@@ -176,8 +176,11 @@ Companions (`.srt .ass .ssa .sub .idx .vtt`) are parsed too, flagged `is_compani
 ```
 >= 0.80  AUTO       pre-ticked, applied automatically by the CLI
 >= 0.55  REVIEW     shown, needs the user to accept (CLI: --accept-review)
-<  0.55  UNMATCHED  never renamed; the trace says why
+<  0.55  UNMATCHED  not renamed unless the user accepts its best guess; the trace says why
 ```
+An UNMATCHED result can still carry a best guess (`MatchResult.candidate`). `accept_match()`
+marks it, and its subtitles, `accepted`; the status is then REVIEW and `build_plan` names it.
+The confidence is left as it was. The CLI has no way to accept a guess.
 
 ### 5.2 Grouping and classification
 `group_files` groups by `(parent folder, normalized file title)`; files with no own title
@@ -389,10 +392,13 @@ libvpx-vp9, libxvid).
 - Matching runs in a `MatchWorker` QThread, which also calls `build_plan` to fill names.
 - Right-click a row: Accept, Reject, Re-match as tv/anime/movie, Re-match with season…,
   Open containing folder. Re-matching replaces only those rows.
+- An UNMATCHED row with a guess shows "? Title (Year): not sure, tick to accept". Ticking it (or
+  Accept) names it and re-splits the columns (`_regroup`), so the title gets its own column.
 - `split_sections` builds the columns using `title_groups`, so cross-provider season
   folders stay one column; it computes `folder_new_name` / `folder_src` for the footer.
 - **Apply** on a column: builds ops for the ticked rows; the column's dropped folder is
-  renamed **only when every pending file of that title is accepted**; shows a confirmation
+  renamed **only when every pending file of that title is accepted** (and a show's folder only
+  when it holds no other title); shows a confirmation
   with a preview; marks rows DONE; follows renamed folders so later actions use real paths.
 - **Undo** reverts the last batch and re-matches the dropped paths.
 - **Settings**: TMDb key (masked), TV scheme, movie scheme, rename folders, prefer

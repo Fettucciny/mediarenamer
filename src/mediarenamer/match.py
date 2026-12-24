@@ -65,12 +65,23 @@ class MatchResult:
     movie_original: str | None = None
     movie_year: int | None = None
     tmdb_id: int | None = None
+    accepted: bool = False      # the user confirmed a match scored below REVIEW (accept_match)
+
+    @property
+    def candidate(self) -> str:
+        """The best guess for display, 'Title (2026)' or 'Show S01E02'; '' when nothing
+        specific enough to rename to was found. Low-confidence guesses have one too."""
+        if self.kind == "movie" and self.movie_title:
+            return self.movie_title + (f" ({self.movie_year})" if self.movie_year else "")
+        if self.kind == "tv" and self.show and self.season is not None and self.episode is not None:
+            return f"{self.show} S{self.season:02d}E{self.episode:02d}"
+        return ""
 
     @property
     def status(self) -> str:
         if self.confidence >= AUTO:
             return "AUTO"
-        if self.confidence >= REVIEW:
+        if self.confidence >= REVIEW or (self.accepted and self.candidate):
             return "REVIEW"
         return "UNMATCHED"
 
@@ -453,6 +464,23 @@ _LANG_SUFFIX = re.compile(r"(?i)\.(chs|cht|sc|tc|eng?|en|jpn?|ja|zh|zh-hans|zh-h
 def _companion_key(p: Path) -> str:
     """'Show - 01.chs' and 'Show - 01' pair up."""
     return _LANG_SUFFIX.sub("", p.stem).casefold()
+
+
+def accept_match(r: MatchResult, results: list[MatchResult]) -> list[MatchResult]:
+    """The user confirms an UNMATCHED result's best guess: it counts as REVIEW from now on.
+    Subtitles / the video with the same stem and the same guess are accepted with it.
+    Returns the results accepted (empty when there is no guess to accept)."""
+    if r.status != "UNMATCHED" or not r.candidate:
+        return []
+    path = r.file.path
+    out = [x for x in results if x is r or (
+        x.status == "UNMATCHED" and x.candidate == r.candidate
+        and x.file.path.parent == path.parent
+        and _companion_key(x.file.path) == _companion_key(path))]
+    for x in out:
+        x.accepted = True
+        x.trace.append(f"accepted by the user: '{x.candidate}'")
+    return out
 
 
 def match_all(files: list[ParsedFile], *, kind: str = "auto",
