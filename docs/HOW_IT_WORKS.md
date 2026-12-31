@@ -113,6 +113,8 @@ MediaRenamer.cmd     dev launcher (pythonw from source)
 confidence**, never a final answer.
 
 ### 4.1 Cleaning the name
+`_unbracket` first rewrites bracket-style fansub names (`[Group][Title][01][1080p]`,
+`[Group] Title [01]`) to the plain form `[Group] Title EP01 [1080p]`.
 `_clean_stem` normalizes full-width characters (NFKC), pulls out bracketed groups
 (`[...]`, `{...}`, `【...】`) into a list, strips glued CJK release words
 (`1080P国语中字` → `1080P`), CJK punctuation, `年` after years, and turns `.`/`_` into
@@ -180,6 +182,7 @@ Companions (`.srt .ass .ssa .sub .idx .vtt`) are parsed too, flagged `is_compani
 ```
 An UNMATCHED result can still carry a best guess (`MatchResult.candidate`). `accept_match()`
 marks it, and its subtitles, `accepted`; the status is then REVIEW and `build_plan` names it.
+A guess needs a season and episode for TV and anime: a show without one can't name a file.
 The confidence is left as it was. The CLI has no way to accept a guess.
 
 ### 5.2 Grouping and classification

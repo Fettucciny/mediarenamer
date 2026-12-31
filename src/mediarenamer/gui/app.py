@@ -465,6 +465,11 @@ class SectionPanel(QFrame):
         guesses = [self.model.rows[i] for i in rows if _can_accept(self.model.rows[i])]
         if guesses:
             self.model.accept_requested.emit(guesses)
+        elif not any(self.model.rows[i].new_name for i in rows):
+            r = self.model.rows[rows[0]]
+            QMessageBox.information(self, "Nothing to accept",
+                                    f"There is no new name to accept for {r.file.path.name}:\n"
+                                    + (r.trace[-1].lstrip("! ") if r.trace else "no evidence"))
 
     def _ask_season(self, paths: list[Path]) -> None:
         n, ok = QInputDialog.getInt(self, "Season", "Season number for the selected files:", 1, 1, 99)

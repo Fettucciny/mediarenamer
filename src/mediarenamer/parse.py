@@ -110,7 +110,7 @@ KNOWN_ANIME_GROUPS = {
     "anime time", "reinforce", "gjm", "doki", "coalgirls", "underwater", "fff", "vivid",
     "damedesuyo", "sallysubs", "exiled-destiny", "utw", "chihiro", "comicat", "romanticat",
     "sweetsub", "kamigami", "dmhy", "mingy", "haruhana", "sbsub", "billion meta lab",
-    "nan-raws", "hysub", "ktxp", "jibaketa", "orion", "seed-raws", "trix", "varyg", "toonshub",
+    "nan-raws", "uha-wings", "hysub", "ktxp", "jibaketa", "orion", "seed-raws", "trix", "varyg", "toonshub",
 }
 
 _CN_DIGITS = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7,
@@ -189,6 +189,58 @@ def _clean_stem(stem: str) -> tuple[str, list[str]]:
     s = re.sub(r"[._]+", " ", s)
     s = re.sub(r"\s+", " ", s).strip(" -")
     return s, brackets
+
+
+# '[01]', '[01v2]', '[12 END]': a bracket holding nothing but an episode number
+BRACKET_EP_RE = re.compile(r"(?i)\s*(?:ep?\s*)?(\d{1,3})(?:v\d)?\s*(?:end|fin|完)?\s*")
+
+
+def _bracket_episode(content: str) -> str | None:
+    """The marker a bracket stands for ('01' -> 'EP01', '第01话' as it is), if it is only that."""
+    m = BRACKET_EP_RE.fullmatch(content)
+    if m:
+        return None if m.group(1) in RESOLUTION_NUMBERS else f"EP{m.group(1)}"
+    c = content.strip()
+    return c if SXXEYY_RE.fullmatch(c) or CJK_EP_RE.fullmatch(c) else None
+
+
+def _unbracket(stem: str) -> tuple[str, bool]:
+    """Fansub names that keep the title and/or the episode number in brackets, rewritten to
+    the plain form: '[Group][Title][01][1080p]' -> '[Group] Title EP01 [1080p]', and
+    '[Group] Title [01][1080p]' likewise. Returns (stem, whether an episode bracket was used)."""
+    s = unicodedata.normalize("NFKC", stem)
+    found = list(BRACKET_RE.finditer(s))
+    inner = [m.group(0)[1:-1].strip() for m in found]
+    ep_at = next((i for i, c in enumerate(inner) if _bracket_episode(c)), None)
+    # a subtitle's language suffix ('[...][01].chs') is not a title
+    outside = re.sub(r"\.[A-Za-z-]{2,7}$", "", BRACKET_RE.sub(" ", s))
+
+    if re.search(r"\w", outside):
+        if ep_at is None or any(h.source != "bare" for h in _episode_hints(_clean_stem(s)[0])[0]):
+            return stem, False
+        m = found[ep_at]
+        return f"{s[:m.start()]} {_bracket_episode(inner[ep_at])} {s[m.end():]}", True
+
+    def is_tag(c: str) -> bool:
+        toks = re.split(r"[\s._]+", _clean_stem(c)[0])
+        return _is_stop_token(toks[0]) or c.casefold() in ("movie", "剧场版", "劇場版") or not toks[0]
+
+    # everything is in brackets: the title is what stands between the group and the episode / tags
+    first = 1
+    while first < len(inner) and first != ep_at and (is_year(inner[first]) or "新番" in inner[first]):
+        first += 1
+    end = first
+    while end < len(inner) and end != ep_at and not is_tag(inner[end]):
+        end += 1
+    title, head = inner[first:end], f"[{inner[0]}]" if inner else ""
+    if not title:
+        if ep_at is None or ep_at == 0:
+            return stem, False
+        title, head = [inner[0]], ""       # '[Title][01][1080p]': no group
+    skipped = "".join(f"[{c}]" for c in inner[1:first]) if head else ""
+    rest = "".join(f"[{c}]" for i, c in enumerate(inner) if i >= max(end, 1) and i != ep_at)
+    episode = _bracket_episode(inner[ep_at]) if ep_at is not None else ""
+    return f"{head} {' '.join(title)} {episode} {skipped}{rest}{s[found[-1].end():]}".strip(), bool(episode)
 
 
 def _is_stop_token(tok: str) -> bool:
@@ -311,7 +363,7 @@ def parse_path_context(path: Path, root: Path) -> tuple[list[str], list[int], di
 
 
 def parse_file(path: Path, root: Path) -> ParsedFile:
-    stem = path.stem
+    stem, bracket_ep = _unbracket(path.stem)
     clean, brackets = _clean_stem(stem)
     pf = ParsedFile(path=path, title="", is_companion=path.suffix.casefold() in COMPANION_EXTS)
 
@@ -374,6 +426,8 @@ def parse_file(path: Path, root: Path) -> ParsedFile:
         score += 0.3          # '2nd Season' is anime naming convention
     if pf.episode_hints and pf.episode_hints[0].source == "bare" and pf.release_group:
         score += 0.15
+    if bracket_ep and pf.release_group:
+        score += 0.25         # '[Group][Title][01]' is a fansub convention
     pf.anime_score = min(1.0, score)
     pf.groups = brackets
     if pf.release_group is None:
